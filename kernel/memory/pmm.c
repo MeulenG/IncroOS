@@ -113,6 +113,9 @@ int pmm_init() {
     pmm_mark_range(0, PMM_KERNEL_START, true);
     pmm_mark_range(PMM_KERNEL_START, PMM_KERNEL_START + PMM_KERNEL_RESERVED, true);
     pmm_mark_range(PMM_BITMAP_ADDRESS, PMM_BITMAP_ADDRESS + bitmap_size, true);
+    // The framebuffer can sit inside a usable range, so reserve all of it
+    pmm_mark_range(info->vbe_mode_info.framebuffer,
+                   info->vbe_mode_info.framebuffer + (uint64_t)info->vbe_mode_info.pitch * info->vbe_mode_info.height, true);
 
     kprintf("[PMM] Physical Memory Manager initialized: %lu MB below 0x%lx, %lu pages free\n",
             top / (1024 * 1024), top, total_pages - used_pages);
@@ -149,10 +152,14 @@ int validate_pmm(void) {
             return -1;
         }
     }
-    uint64_t framebuffer_page = info->vbe_mode_info.framebuffer / PAGE_SIZE;
-    if (framebuffer_page < total_pages && !is_page_allocated(framebuffer_page)) {
-        serial_writestring("PMM validation failed: the framebuffer is marked free\n");
-        return -1;
+    uint64_t framebuffer_size = (uint64_t)info->vbe_mode_info.pitch * info->vbe_mode_info.height;
+    if (framebuffer_size > 0) {
+        uint64_t first = info->vbe_mode_info.framebuffer / PAGE_SIZE;
+        uint64_t last = (info->vbe_mode_info.framebuffer + framebuffer_size - 1) / PAGE_SIZE;
+        if ((first < total_pages && !is_page_allocated(first)) || (last < total_pages && !is_page_allocated(last))) {
+            serial_writestring("PMM validation failed: the framebuffer is marked free\n");
+            return -1;
+        }
     }
 
     // A fresh page has to be usable RAM above the kernel and the bitmap
