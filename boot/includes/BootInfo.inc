@@ -73,6 +73,12 @@ BuildBootInfo:
     mov     eax, dword [es:di + 8]
     or      eax, dword [es:di + 12]
     jz      .skip
+    ; a 24-byte (ACPI 3) entry with the enabled bit clear has to be ignored
+    cmp     ecx, 20
+    jbe     .keep
+    test    byte [es:di + 20], 1
+    jz      .skip
+.keep:
     inc     bp
     add     di, E820_ENTRY_SIZE
     cmp     bp, BOOT_INFO_MAX_MEMORY_ENTRIES
