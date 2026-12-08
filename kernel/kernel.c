@@ -14,6 +14,9 @@
 #include "drivers/ata.h"
 #include "drivers/fat32.h"
 #include "../libs/zstd/zstd_kernel.h"
+#include "boot_info.h"
+
+const struct boot_info* g_boot_info = NULL;
 
 static void uint64_to_string(uint64_t value, char* buffer) {
     if (value == 0) {
