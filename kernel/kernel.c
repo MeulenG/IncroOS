@@ -13,6 +13,10 @@
 #include "output/vesa_terminal.h"
 #include "drivers/ata.h"
 #include "drivers/fat32.h"
+#include "../libs/zstd/zstd_kernel.h"
+#include "boot_info.h"
+
+const struct boot_info* g_boot_info = NULL;
 
 static void uint64_to_string(uint64_t value, char* buffer) {
     if (value == 0) {
@@ -35,10 +39,26 @@ static void uint64_to_string(uint64_t value, char* buffer) {
     buffer[j] = '\0';
 }
 
-void kMain(void) {
+void kMain(const struct boot_info* boot_info) {
     serial_init();
 
     serial_writestring("\n\n=== IncroOS Kernel Starting ===\n");
+
+    // The PMM and VESA take memory and screen details from stage2's block, so it has to be there
+    if (boot_info == NULL || boot_info->magic != BOOT_INFO_MAGIC || boot_info->version != BOOT_INFO_VERSION
+        || boot_info->size != sizeof(struct boot_info)) {
+        serial_writestring("No valid boot info from stage2 (wrong magic, version or size). Halting.\n");
+        while (1) {
+            __asm__ volatile("cli; hlt");
+        }
+    }
+    g_boot_info = boot_info;
+    kprintf("Boot info: kernel at 0x%lx (%lu bytes), boot drive 0x%x, %u memory map entries\n",
+            boot_info->kernel_address, boot_info->kernel_size, boot_info->boot_drive, boot_info->memory_map_count);
+    for (uint32_t i = 0; i < boot_info->memory_map_count; i++) {
+        const struct e820_entry* entry = &boot_info->memory_map[i];
+        kprintf("  0x%lx - 0x%lx type %u\n", entry->base, entry->base + entry->length, entry->type);
+    }
 
     terminal_initialize();
 
@@ -47,7 +67,7 @@ void kMain(void) {
         {"GDT Initialization\n", init_gdt, validate_gdt, TRUE},
         {"IDT Initialization\n", fill_idt_slots, NULL, TRUE},
         {"PIC Remapping\n", (int (*)())pic_init, NULL, TRUE},
-        {"PMM Initialization\n", (int (*)())pmm_init, NULL, TRUE},
+        {"PMM Initialization\n", (int (*)())pmm_init, validate_pmm, TRUE},
         {"VMM Initialization\n", (int (*)())vmm_init, NULL, TRUE},
         {"KMALLOC Initialization\n", (int (*)())kmalloc_init, validate_kmalloc, TRUE},
         {"VESA Initialization\n", (int (*)())vesa_terminal_initialize, NULL, TRUE},
@@ -97,7 +117,9 @@ void kMain(void) {
         return;
     }
     // read a FAT entry to find the next cluster in the chain
-    uint8_t* file_buffer = kmalloc(file_size);
+    // fat32_read_file writes whole clusters, so round the buffer up
+    uint32_t cluster_bytes = bpb->bytes_per_sector * bpb->sectors_per_cluster;
+    uint8_t* file_buffer = kmalloc(((file_size + cluster_bytes - 1) / cluster_bytes) * cluster_bytes);
     if (file_buffer == NULL) {
         kprintf("Failed to allocate memory for file buffer\n");
         return;
@@ -108,6 +130,9 @@ void kMain(void) {
     } else {
         kprintf("Successfully read file starting at cluster %u\n", found_cluster);
     }
+
+    validate_fat32_write(bpb);
+    validate_zstd();
     
     // Needs to fix this and add it into the boot service at some point where it self-tests the services as a part of the bootup
     /*
