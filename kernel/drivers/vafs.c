@@ -445,7 +445,7 @@ static uint8_t* vafs_load_file(struct bios_parameter_block* bpb, const char* nam
 }
 
 // HELLO.PAK is tests/vafs/hello-world.pack, built by bake. The expected values come from
-// tests/vafs/vafs_ls.py.
+// "test_pack list", see tests/vafs.
 static int vafs_check_bake_pack(struct vafs* vafs) {
     struct vafs_node root, entry;
     struct vafs_dir it;
@@ -480,7 +480,7 @@ static int vafs_check_bake_pack(struct vafs* vafs) {
     return 0;
 }
 
-// VAFSRAW.PAK and VAFSZST.PAK come from tests/vafs/make_test_pack.py, which writes 8KB blocks so
+// VAFSRAW.PAK and VAFSZST.PAK come from tests/vafs/test_pack.c, which writes 8KB blocks so
 // reads cross block boundaries. Keep the content checks in sync with it.
 static int vafs_check_generated_pack(struct vafs* vafs, const char* label) {
     struct vafs_node node;

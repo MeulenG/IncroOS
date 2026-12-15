@@ -60,12 +60,22 @@ if(MFOS)
     # defaults to the bake submodule build (as in CI), override with -DMKCDK=<path> for a local bake checkout
     set(MKCDK ${BAKE_DIR}/build/bin/mkcdk CACHE FILEPATH "Path to the mkcdk disk image tool")
 
-    # The generated VaFS packs validate_vafs mounts, see tests/vafs
+    # The generated VaFS packs validate_vafs mounts, see tests/vafs. test_pack runs on the build machine
+    # and links the libvafs and zstd from the same bake build as mkcdk.
+    get_filename_component(BAKE_BUILD_DIR ${MKCDK}/../.. ABSOLUTE)
+    add_custom_command(
+        OUTPUT ${CMAKE_BINARY_DIR}/test_pack
+        COMMAND gcc -O2 -Wall -Wextra ${CMAKE_SOURCE_DIR}/tests/vafs/test_pack.c -o ${CMAKE_BINARY_DIR}/test_pack
+                -I${BAKE_DIR}/libs/vafs/libvafs/include -I${BAKE_BUILD_DIR}/bundled_zstd-prefix/include
+                -L${BAKE_BUILD_DIR}/lib -L${BAKE_BUILD_DIR}/bundled_zstd-prefix/lib -lvafs -lvafs-blockcache -lzstd
+        DEPENDS ${CMAKE_SOURCE_DIR}/tests/vafs/test_pack.c
+        COMMENT "Compiling the VaFS test pack writer"
+    )
     add_custom_command(
         OUTPUT ${CMAKE_BINARY_DIR}/VAFSRAW.PAK ${CMAKE_BINARY_DIR}/VAFSZST.PAK
-        COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/vafs/make_test_pack.py raw ${CMAKE_BINARY_DIR}/VAFSRAW.PAK
-        COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/vafs/make_test_pack.py zstd ${CMAKE_BINARY_DIR}/VAFSZST.PAK
-        DEPENDS ${CMAKE_SOURCE_DIR}/tests/vafs/make_test_pack.py
+        COMMAND ${CMAKE_BINARY_DIR}/test_pack raw ${CMAKE_BINARY_DIR}/VAFSRAW.PAK
+        COMMAND ${CMAKE_BINARY_DIR}/test_pack zstd ${CMAKE_BINARY_DIR}/VAFSZST.PAK
+        DEPENDS ${CMAKE_BINARY_DIR}/test_pack
         COMMENT "Generating VaFS test packs"
     )
 

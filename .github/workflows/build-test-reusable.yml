@@ -51,7 +51,6 @@ jobs:
           cmake \
           ninja-build \
           python3 \
-          zstd \
           git \
           curl \
           mtools \
