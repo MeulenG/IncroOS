@@ -3,11 +3,20 @@
 #include "../../libs/zstd/zstd.h"
 
 #define VAFS_MAGIC          0x3144524D
-#define VAFS_VERSION        0x00010000
-#define VAFS_STREAM_MAGIC   0x314D5356
+#define VAFS_VERSION        0x00030000
 #define VAFS_MAX_BLOCK_SIZE (1024 * 1024)
+#define VAFS_BLOCK_STORED   0x0001 // the block didn't get smaller, so it is not compressed
 // The largest descriptor: a symlink with a full length name and target
-#define VAFS_MAX_DESCRIPTOR (8 + 2 * VAFS_MAX_NAME)
+#define VAFS_MAX_DESCRIPTOR (sizeof(struct vafs_symlink_descriptor) + 2 * VAFS_MAX_NAME)
+
+struct vafs_stream_layout {
+    uint32_t block_size;           // decoded size of every block but the last
+    uint32_t data_offset;          // where the blocks start in the image
+    uint32_t data_length;
+    uint32_t block_headers_offset; // from the start of the image
+    uint32_t block_headers_count;
+    uint32_t reserved;
+} __attribute__((packed));
 
 struct vafs_header {
     uint32_t magic;
@@ -16,9 +25,9 @@ struct vafs_header {
     uint16_t feature_count;
     uint16_t reserved;
     uint32_t attributes;
-    uint32_t descriptor_offset;
-    uint32_t data_offset;
-    struct vafs_position root; // the root directory's entry list, there is no descriptor for it
+    struct vafs_stream_layout descriptors;
+    struct vafs_stream_layout data;
+    struct vafs_position root; // the root directory's descriptor
 } __attribute__((packed));
 
 struct vafs_feature_header {
@@ -26,16 +35,16 @@ struct vafs_feature_header {
     uint32_t length; // including this header
 } __attribute__((packed));
 
-struct vafs_stream_header {
-    uint32_t magic;
-    uint32_t block_size;           // decoded size of every block but the last
-    uint32_t block_headers_offset; // from the start of the stream
-    uint32_t block_headers_count;
+// How each stream is compressed: "zstd", or empty for not at all
+struct vafs_encoding_feature {
+    struct vafs_feature_header base;
+    char descriptors[8];
+    char data[8];
 } __attribute__((packed));
 
 struct vafs_block_header {
     uint32_t length_on_disk;
-    uint32_t offset; // from the start of the stream, header included
+    uint32_t offset; // from the stream's data_offset
     uint32_t crc;    // of the decoded block
     uint16_t flags;
     uint16_t reserved;
@@ -46,27 +55,48 @@ struct vafs_descriptor {
     uint16_t length; // whole descriptor, name (and target) included
 } __attribute__((packed));
 
+// Only mode is used, the rest is here to get the size right
+struct vafs_metadata {
+    uint32_t mask;
+    uint32_t mode; // type and permission bits, like st_mode
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t link_count;
+    uint32_t xattr_count;
+    uint32_t xattr_index;
+    uint64_t object_id;
+    struct {
+        int64_t seconds;
+        uint32_t nanoseconds;
+    } __attribute__((packed)) times[4]; // modified, accessed, changed, created
+    uint32_t device_major;
+    uint32_t device_minor;
+    uint32_t windows_attributes;
+} __attribute__((packed));
+
 struct vafs_file_descriptor {
     struct vafs_descriptor base;
     struct vafs_position data;
     uint32_t file_length;
-    uint32_t permissions;
+    struct vafs_metadata metadata;
 } __attribute__((packed));
 
 struct vafs_directory_descriptor {
     struct vafs_descriptor base;
     struct vafs_position descriptor;
-    uint32_t permissions;
+    struct vafs_metadata metadata;
 } __attribute__((packed));
 
 struct vafs_symlink_descriptor {
     struct vafs_descriptor base;
     uint16_t name_length;
     uint16_t target_length;
+    struct vafs_metadata metadata;
 } __attribute__((packed));
 
 struct vafs_stream {
-    uint32_t start; // offset of the stream in the image
+    int zstd;
+    uint32_t start; // where the blocks start in the image
     uint32_t block_size;
     uint32_t block_count;
     const struct vafs_block_header* blocks;
@@ -78,15 +108,14 @@ struct vafs_stream {
 struct vafs {
     const uint8_t* image;
     uint32_t size;
-    int zstd;
     ZSTD_DCtx* dctx;
-    struct vafs_position root;
+    struct vafs_position root; // the root directory's entry list
     struct vafs_stream descriptors;
     struct vafs_stream data;
 };
 
-// The filter feature. bake installs it without a payload, and then it always means zstd.
-static const uint8_t vafs_filter_guid[16] = {
+// VA_FS_FEATURE_FILTER, which holds a vafs_encoding_feature
+static const uint8_t vafs_encoding_guid[16] = {
     0x91, 0x5D, 0xC2, 0x99, 0x99, 0xFA, 0x71, 0x4A,
     0x9C, 0xB5, 0x96, 0x1A, 0xA9, 0x3D, 0xDF, 0xBB
 };
@@ -119,27 +148,21 @@ static int vafs_in_image(struct vafs* vafs, uint32_t offset, uint32_t length) {
     return offset <= vafs->size && length <= vafs->size - offset;
 }
 
-static int vafs_stream_open(struct vafs* vafs, uint32_t start, struct vafs_stream* stream) {
-    if (!vafs_in_image(vafs, start, sizeof(struct vafs_stream_header))) {
-        return -1;
-    }
-    const struct vafs_stream_header* header = (const struct vafs_stream_header*)(vafs->image + start);
-    if (header->magic != VAFS_STREAM_MAGIC || header->block_size == 0 || header->block_size > VAFS_MAX_BLOCK_SIZE
-        || header->block_headers_offset > vafs->size - start) {
-        return -1;
-    }
-    uint32_t table = start + header->block_headers_offset;
-    if (header->block_headers_count > (vafs->size - table) / sizeof(struct vafs_block_header)) {
+static int vafs_stream_open(struct vafs* vafs, const struct vafs_stream_layout* layout, struct vafs_stream* stream) {
+    if (layout->block_size == 0 || layout->block_size > VAFS_MAX_BLOCK_SIZE
+        || !vafs_in_image(vafs, layout->data_offset, layout->data_length)
+        || layout->block_headers_offset > vafs->size
+        || layout->block_headers_count > (vafs->size - layout->block_headers_offset) / sizeof(struct vafs_block_header)) {
         return -1;
     }
 
-    stream->start = start;
-    stream->block_size = header->block_size;
-    stream->block_count = header->block_headers_count;
-    stream->blocks = (const struct vafs_block_header*)(vafs->image + table);
+    stream->start = layout->data_offset;
+    stream->block_size = layout->block_size;
+    stream->block_count = layout->block_headers_count;
+    stream->blocks = (const struct vafs_block_header*)(vafs->image + layout->block_headers_offset);
     stream->cached_index = -1;
     stream->cached_length = 0;
-    stream->cache = kmalloc(header->block_size);
+    stream->cache = kmalloc(layout->block_size);
     return stream->cache != NULL ? 0 : -1;
 }
 
@@ -160,7 +183,7 @@ static int vafs_load_block(struct vafs* vafs, struct vafs_stream* stream, uint32
     // the cache gets overwritten now, so it holds no valid block until this succeeds
     stream->cached_index = -1;
     uint32_t length;
-    if (vafs->zstd) {
+    if (stream->zstd && !(block->flags & VAFS_BLOCK_STORED)) {
         size_t decoded = ZSTD_decompressDCtx(vafs->dctx, stream->cache, stream->block_size, source, block->length_on_disk);
         if (ZSTD_isError(decoded)) {
             return -1;
@@ -210,6 +233,20 @@ static int vafs_stream_read(struct vafs* vafs, struct vafs_stream* stream, struc
     return 0;
 }
 
+// Compression is stored by name, only zstd and none are supported
+static int vafs_parse_encoding(const char name[8], int* zstd) {
+    const char* expected = "zstd";
+    *zstd = name[0] != '\0';
+    for (int i = 0; *zstd && i < 5; i++) {
+        if (name[i] != expected[i]) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int vafs_read_descriptor(struct vafs* vafs, struct vafs_position* position, struct vafs_node* entry);
+
 int vafs_mount(const uint8_t* image, uint32_t size, struct vafs** vafs_out) {
     if (image == NULL || size < sizeof(struct vafs_header)) {
         return -1;
@@ -226,7 +263,6 @@ int vafs_mount(const uint8_t* image, uint32_t size, struct vafs** vafs_out) {
     memset(vafs, 0, sizeof(struct vafs));
     vafs->image = image;
     vafs->size = size;
-    vafs->root = header->root;
 
     int status = 0;
     uint32_t offset = sizeof(struct vafs_header);
@@ -237,33 +273,43 @@ int vafs_mount(const uint8_t* image, uint32_t size, struct vafs** vafs_out) {
             status = -1;
             break;
         }
-        int filter = 1;
+        int is_encoding = 1;
         for (int j = 0; j < 16; j++) {
-            if (feature->guid[j] != vafs_filter_guid[j]) {
-                filter = 0;
+            if (feature->guid[j] != vafs_encoding_guid[j]) {
+                is_encoding = 0;
             }
         }
-        if (filter) {
-            // libvafs' own tools store a filter type (aplib or brieflz) after the header, those are not supported
-            if (feature->length != sizeof(struct vafs_feature_header)) {
+        if (is_encoding) {
+            const struct vafs_encoding_feature* encoding = (const struct vafs_encoding_feature*)feature;
+            if (feature->length < sizeof(*encoding)
+                || vafs_parse_encoding(encoding->descriptors, &vafs->descriptors.zstd) != 0
+                || vafs_parse_encoding(encoding->data, &vafs->data.zstd) != 0) {
                 status = -1;
             }
-            vafs->zstd = 1;
         }
         offset += feature->length;
     }
 
-    if (status == 0 && vafs->zstd) {
+    if (status == 0 && (vafs->descriptors.zstd || vafs->data.zstd)) {
         vafs->dctx = ZSTD_createDCtx();
         if (vafs->dctx == NULL) {
             status = -1;
         }
     }
     if (status == 0) {
-        status = vafs_stream_open(vafs, header->descriptor_offset, &vafs->descriptors);
+        status = vafs_stream_open(vafs, &header->descriptors, &vafs->descriptors);
     }
     if (status == 0) {
-        status = vafs_stream_open(vafs, header->data_offset, &vafs->data);
+        status = vafs_stream_open(vafs, &header->data, &vafs->data);
+    }
+    if (status == 0) {
+        struct vafs_position position = header->root;
+        struct vafs_node root;
+        if (vafs_read_descriptor(vafs, &position, &root) != 0 || root.type != VAFS_NODE_DIRECTORY) {
+            status = -1;
+        } else {
+            vafs->root = root.position;
+        }
     }
     if (status != 0) {
         vafs_unmount(vafs);
@@ -305,7 +351,7 @@ static int vafs_read_descriptor(struct vafs* vafs, struct vafs_position* positio
         }
         entry->position = file->data;
         entry->size = file->file_length;
-        entry->permissions = file->permissions;
+        entry->permissions = file->metadata.mode & 07777;
         name = buffer + sizeof(*file);
         name_length = base.length - sizeof(*file);
     } else if (base.type == VAFS_NODE_DIRECTORY) {
@@ -314,7 +360,7 @@ static int vafs_read_descriptor(struct vafs* vafs, struct vafs_position* positio
             return -1;
         }
         entry->position = dir->descriptor;
-        entry->permissions = dir->permissions;
+        entry->permissions = dir->metadata.mode & 07777;
         name = buffer + sizeof(*dir);
         name_length = base.length - sizeof(*dir);
     } else if (base.type == VAFS_NODE_SYMLINK) {
@@ -325,9 +371,10 @@ static int vafs_read_descriptor(struct vafs* vafs, struct vafs_position* positio
         }
         name = buffer + sizeof(*link);
         name_length = link->name_length;
+        entry->permissions = link->metadata.mode & 07777;
         memcpy(entry->target, name + name_length, link->target_length);
     } else {
-        return -1;
+        return -1; // device nodes, pipes and hardlinks, bake doesn't write those
     }
 
     // names are not null-terminated on disk, entry is zeroed so the copy ends up terminated
@@ -631,8 +678,8 @@ int validate_vafs(struct bios_parameter_block* bpb) {
 
     // a flipped byte in the compressed data block: the descriptors are fine, reading the file is not
     memcpy(copy, images[0], size);
-    uint32_t data_offset = ((const struct vafs_header*)copy)->data_offset;
-    copy[data_offset + sizeof(struct vafs_stream_header) + 100] ^= 0x01;
+    uint32_t data_offset = ((const struct vafs_header*)copy)->data.data_offset;
+    copy[data_offset + 100] ^= 0x01;
     struct vafs_node file;
     uint8_t byte;
     if (vafs_mount(copy, size, &vafs) != 0 || vafs_lookup(vafs, "/usr/bin/hello-world", &file) != 0) {
@@ -645,7 +692,7 @@ int validate_vafs(struct bios_parameter_block* bpb) {
     }
     vafs_unmount(vafs);
 
-    // cut off in the middle of the data stream's header
+    // cut off right after the start of the data
     memcpy(copy, images[0], size);
     if (vafs_mount(copy, data_offset + 8, &vafs) == 0) {
         kprintf("VAFS validation failed: mounted a truncated pack\n");

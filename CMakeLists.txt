@@ -66,13 +66,14 @@ if(MFOS)
     set(MKCDK ${BAKE_DIR}/build/bin/mkcdk CACHE FILEPATH "Path to the mkcdk disk image tool")
 
     # The generated VaFS packs validate_vafs mounts, see tests/vafs. test_pack runs on the build machine
-    # and links the libvafs and zstd from the same bake build as mkcdk.
+    # and links libcommon, libvafs and zstd from the same bake build as mkcdk.
     get_filename_component(BAKE_BUILD_DIR ${MKCDK}/../.. ABSOLUTE)
     add_custom_command(
         OUTPUT ${CMAKE_BINARY_DIR}/test_pack
         COMMAND gcc -O2 -Wall -Wextra ${CMAKE_SOURCE_DIR}/tests/vafs/test_pack.c -o ${CMAKE_BINARY_DIR}/test_pack
-                -I${BAKE_DIR}/libs/vafs/libvafs/include -I${BAKE_BUILD_DIR}/bundled_zstd-prefix/include
-                -L${BAKE_BUILD_DIR}/lib -L${BAKE_BUILD_DIR}/bundled_zstd-prefix/lib -lvafs -lvafs-blockcache -lzstd
+                -I${BAKE_DIR}/libs/vafs/libvafs/include -I${BAKE_DIR}/libs/common/include
+                -L${BAKE_BUILD_DIR}/libs/common -L${BAKE_BUILD_DIR}/lib -L${BAKE_BUILD_DIR}/bundled_zstd-prefix/lib
+                -lcommon -lvafs -lvafs-blockcache -lzstd
         DEPENDS ${CMAKE_SOURCE_DIR}/tests/vafs/test_pack.c
         COMMENT "Compiling the VaFS test pack writer"
     )
