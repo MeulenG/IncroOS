@@ -167,11 +167,12 @@ static int vafs_stream_open(struct vafs* vafs, const struct vafs_stream_layout* 
 }
 
 static int vafs_load_block(struct vafs* vafs, struct vafs_stream* stream, uint32_t index) {
-    if (stream->cached_index == (int32_t)index) {
-        return 0;
-    }
+    // checked before the cache, a damaged index of 0xFFFFFFFF would match the -1 of an empty one
     if (index >= stream->block_count) {
         return -1;
+    }
+    if (stream->cached_index == (int32_t)index) {
+        return 0;
     }
     const struct vafs_block_header* block = &stream->blocks[index];
     if (block->offset > vafs->size - stream->start
@@ -464,8 +465,12 @@ int vafs_read(struct vafs* vafs, const struct vafs_node* file, uint32_t offset, 
 
     // every data block but the last decodes to block_size bytes, so the offset maps straight to a block
     uint64_t start = (uint64_t)file->position.offset + offset;
+    uint64_t index = file->position.index + start / vafs->data.block_size;
+    if (index >= vafs->data.block_count) {
+        return -1;
+    }
     struct vafs_position position;
-    position.index = file->position.index + (uint32_t)(start / vafs->data.block_size);
+    position.index = (uint32_t)index;
     position.offset = (uint32_t)(start % vafs->data.block_size);
     if (vafs_stream_read(vafs, &vafs->data, &position, buffer, length) != 0) {
         return -1;
@@ -688,6 +693,27 @@ int validate_vafs(struct bios_parameter_block* bpb) {
     }
     if (vafs_read(vafs, &file, 0, &byte, 1) != -1) {
         kprintf("VAFS validation failed: read from a damaged data block succeeded\n");
+        return -1;
+    }
+    vafs_unmount(vafs);
+
+    // a block number that doesn't exist, 0xFFFFFFFF is also what "nothing cached" looks like
+    if (vafs_mount(images[0], size, &vafs) != 0 || vafs_lookup(vafs, "/usr/bin/hello-world", &file) != 0) {
+        kprintf("VAFS validation failed: could not mount HELLO.PAK again\n");
+        return -1;
+    }
+    file.position.index = 0xFFFFFFFF;
+    if (vafs_read(vafs, &file, 0, &byte, 1) != -1) {
+        kprintf("VAFS validation failed: read from a block that does not exist succeeded\n");
+        return -1;
+    }
+    struct vafs_node directory;
+    struct vafs_dir it;
+    directory.type = VAFS_NODE_DIRECTORY;
+    directory.position = file.position;
+    vafs->descriptors.cached_index = -1; // nothing cached, like right after a failed load
+    if (vafs_opendir(vafs, &directory, &it) != -1) {
+        kprintf("VAFS validation failed: opened a directory in a block that does not exist\n");
         return -1;
     }
     vafs_unmount(vafs);
