@@ -13,6 +13,7 @@
 #include "output/vesa_terminal.h"
 #include "drivers/ata.h"
 #include "drivers/fat32.h"
+#include "drivers/vafs.h"
 #include "../libs/zstd/zstd_kernel.h"
 #include "boot_info.h"
 
@@ -133,6 +134,7 @@ void kMain(const struct boot_info* boot_info) {
 
     validate_fat32_write(bpb);
     validate_zstd();
+    validate_vafs(bpb);
     
     // Needs to fix this and add it into the boot service at some point where it self-tests the services as a part of the bootup
     /*
